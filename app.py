@@ -1,4 +1,11 @@
-from fastapi import FastAPI
+import http.client
+import ipaddress
+import socket
+import ssl
+from html.parser import HTMLParser
+from urllib.parse import urlsplit, urljoin
+
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
@@ -25,17 +32,17 @@ button,input{font:inherit}button{cursor:pointer}.layout{display:grid;grid-templa
   <div class="brand"><div class="brand-mark">▶</div><div><div class="brand-name">StreamCatch</div><div class="brand-sub">Media workspace</div></div></div>
   <div><div class="nav-label">Workspace</div><div class="nav-item active"><span class="nav-icon">◈</span> Media inspector</div><div class="nav-item"><span class="nav-icon">▣</span> Supported players</div></div>
   <div><div class="nav-label">Recent sessions</div><div class="history-list" id="history"><div class="history-entry">No recent sessions</div></div><button class="clear" id="clearHistory" type="button">Clear history</button></div>
-  <div class="sidebar-bottom"><div class="privacy"><strong>◉ Privacy-first processing</strong>Page URLs are previewed in supported players. Direct file URLs are handled by your browser, not proxied by our server.</div></div>
+  <div class="sidebar-bottom"><div class="privacy"><strong>◉ Public embed lookup</strong>Only public Re:player page markup is checked for visible YouTube iframe links. Stream files are never fetched or proxied.</div></div>
 </aside>
 <main class="main">
   <div class="topbar"><div class="crumb">Workspace <span style="color:#43516b">/</span> Media inspector</div><div class="status"><span class="dot"></span> System operational</div></div>
-  <section class="hero"><div class="eyebrow">Media inspector · 0.2</div><h1>Find your media.<br><span style="color:#9aa8ff">Keep it simple.</span></h1><p>Preview supported YouTube and Re:player pages, or inspect a direct video file supplied by its owner.</p></section>
+  <section class="hero"><div class="eyebrow">Media inspector · 0.2</div><h1>Find your media.<br><span style="color:#9aa8ff">Keep it simple.</span></h1><p>Find publicly exposed YouTube embeds in Re:player pages, preview supported players, or inspect a direct video file supplied by its owner.</p></section>
   <section class="search-card">
     <div class="field-label"><label for="mediaUrl">VIDEO OR PLAYER URL</label><span>YOUTUBE · RE:PLAYER · MP4 · WEBM</span></div>
     <div class="input-row"><input id="mediaUrl" type="url" inputmode="url" autocomplete="url" placeholder="Paste a YouTube, Re:player, or direct video URL" aria-label="Video or player URL"><button class="primary" id="inspectBtn" type="button">Inspect media <span aria-hidden="true">↗</span></button></div>
     <div class="helper"><span>Supports <b>YouTube</b>, <b>Re:player PRO</b> and direct media files.</span><span>Preview runs in your browser</span></div>
   </section>
-  <div class="notice">Downloads require a direct media file URL supplied by the content owner or another authorized source. Protected streams and DRM are not extracted or bypassed.</div>
+  <div class="notice">The resolver reads only public iframe and video metadata from Re:player HTML. It does not inspect hidden player data, fetch media streams, or bypass protected playback.</div>
   <section class="result" id="result" aria-live="polite">
     <div class="result-head"><div class="result-title">Detected media</div><span class="pill" id="typePill">DIRECT FILE</span></div>
     <div class="result-grid">
@@ -49,11 +56,11 @@ button,input{font:inherit}button{cursor:pointer}.layout{display:grid;grid-templa
     </div>
   </section>
   <section class="bottom">
-    <div class="feature"><div class="feature-icon">◉</div><strong>Supported player preview</strong><p>YouTube and Re:player pages open inside their supported embedded player.</p></div>
+    <div class="feature"><div class="feature-icon">◉</div><strong>Supported player preview</strong><p>Finds a YouTube embed only when the page publishes its iframe URL in readable HTML.</p></div>
     <div class="feature"><div class="feature-icon">⇩</div><strong>Owner-provided downloads</strong><p>Use a direct original file URL supplied by the content owner.</p></div>
-    <div class="feature"><div class="feature-icon">◇</div><strong>No server-side proxy</strong><p>Page and media URLs are not fetched or stored by StreamCatch's backend.</p></div>
+    <div class="feature"><div class="feature-icon">◇</div><strong>No server-side proxy</strong><p>Only the allowlisted Re:player page HTML is checked for public embed references; media files are not fetched or stored.</p></div>
   </section>
-  <div class="footer"><span>StreamCatch · MVP 0.2</span><span>Official embeds and direct authorized media files</span></div>
+  <div class="footer"><span>StreamCatch · MVP 0.3</span><span>Official embeds and direct authorized media files</span></div>
 </main>
 </div>
 <script>
@@ -141,15 +148,52 @@ function renderPlayer(data){
     :'YouTube player loaded using the official embedded-player format. The embedded player does not expose a downloadable MP4 file.';
   showMessage(note,'');
 }
-function inspect(){
+let inspectToken=0;
+async function resolvePublicYoutubeEmbed(data,token){
+  showMessage('Checking publicly exposed YouTube iframe references…','');
+  try{
+    const response=await fetch('/api/resolve-replayer',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({url:data.url})
+    });
+    const result=await response.json();
+    if(token!==inspectToken)return;
+    if(!response.ok)throw new Error(result.detail||'Could not inspect this Re:player page.');
+    if(result.found){
+      const watchUrl=result.youtube_url;
+      renderPlayer({
+        kind:'youtube',
+        url:watchUrl,
+        host:'youtube.com',
+        id:result.video_id,
+        embed:result.embed_url,
+        name:result.title||('YouTube video · '+result.video_id)
+      });
+      currentPageUrl=watchUrl;
+      $('sourceHost').textContent='youtube.com';
+      $('fileFormat').textContent='Public YouTube embed reference';
+      showMessage('Found a YouTube iframe URL published in the page HTML. Open source leads to the original YouTube video. This does not provide a downloadable media file.','success');
+    }else{
+      $('fileName').textContent='No public YouTube embed found';
+      showMessage(result.message||'This page did not publish a readable YouTube iframe URL. StreamCatch will not inspect hidden player data; ask the publisher for the original YouTube link.','error');
+    }
+  }catch(error){
+    if(token!==inspectToken)return;
+    showMessage(error.message+' You can still open the Re:player page directly or ask its publisher for the original YouTube URL.','error');
+  }
+}
+async function inspect(){
   let data;
   try{data=classify($('mediaUrl').value)}catch(e){alert(e.message);return}
+  const token=++inspectToken;
   currentPageUrl=data.url;
   $('result').classList.add('show');
   if(data.kind==='direct')renderDirect(data);else renderPlayer(data);
   $('openBtn').onclick=()=>{if(currentPageUrl)window.open(currentPageUrl,'_blank','noopener,noreferrer')};
   saveHistory(data.url,data.name);
   $('result').scrollIntoView({behavior:'smooth',block:'start'});
+  if(data.kind==='replayer')await resolvePublicYoutubeEmbed(data,token);
 }
 function useOwnerAsset(){
   let data;
@@ -197,10 +241,174 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
 app.add_middleware(SecurityHeadersMiddleware)
 
+
+class PublicYoutubeEmbedParser(HTMLParser):
+    """Read only iframe/embed src values and standard video metadata from public HTML."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.candidates = []
+        self.title = ""
+        self._in_title = False
+
+    def handle_starttag(self, tag, attrs):
+        values = {k.lower(): v for k, v in attrs if k and v is not None}
+        if tag.lower() in ("iframe", "embed"):
+            src = values.get("src") or values.get("data-src")
+            if src:
+                self.candidates.append(src)
+        if tag.lower() == "meta":
+            key = (values.get("property") or values.get("name") or "").lower()
+            content = values.get("content")
+            if content and key in ("og:video", "og:video:url", "twitter:player"):
+                self.candidates.append(content)
+            if content and key in ("og:title", "twitter:title") and not self.title:
+                self.title = content.strip()[:240]
+        if tag.lower() == "title":
+            self._in_title = True
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "title":
+            self._in_title = False
+
+    def handle_data(self, data):
+        if self._in_title and not self.title:
+            value = data.strip()
+            if value:
+                self.title = value[:240]
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection pinned to an already-validated public IP address."""
+    def __init__(self, host, ip_address, timeout=7):
+        super().__init__(host=host, port=443, timeout=timeout, context=ssl.create_default_context())
+        self._validated_ip = ip_address
+
+    def connect(self):
+        raw_socket = socket.create_connection((self._validated_ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw_socket, server_hostname=self.host)
+
+
+def _public_ip_for_replayer(host):
+    try:
+        records = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError:
+        raise HTTPException(status_code=502, detail="The Re:player hostname could not be resolved.")
+    addresses = []
+    for record in records:
+        ip_text = record[4][0]
+        try:
+            parsed_ip = ipaddress.ip_address(ip_text)
+        except ValueError:
+            continue
+        if not parsed_ip.is_global:
+            raise HTTPException(status_code=400, detail="The hostname resolved to a non-public network address; request blocked.")
+        if ip_text not in addresses:
+            addresses.append(ip_text)
+    if not addresses:
+        raise HTTPException(status_code=502, detail="No public IP address was available for the Re:player host.")
+    return addresses[0]
+
+
+def _youtube_id_from_public_embed(raw_url, page_url):
+    candidate = urljoin(page_url, raw_url.strip())
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or parsed.username or parsed.password:
+        return None
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    if host not in ("youtube.com", "youtube-nocookie.com"):
+        return None
+    import re
+    match = re.match(r"^/(?:embed|v)/([A-Za-z0-9_-]{11})(?:/|$)", parsed.path)
+    return match.group(1) if match else None
+
+
+@app.post("/api/resolve-replayer")
+async def resolve_replayer(payload: dict):
+    raw_url = payload.get("url") if isinstance(payload, dict) else None
+    if not isinstance(raw_url, str) or len(raw_url) > 2048:
+        raise HTTPException(status_code=400, detail="A valid Re:player URL is required.")
+    try:
+        parsed = urlsplit(raw_url.strip())
+        port = parsed.port
+    except ValueError:
+        raise HTTPException(status_code=400, detail="The URL is not valid.")
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if (
+        parsed.scheme != "https"
+        or host not in ("replayer.pro", "www.replayer.pro")
+        or port not in (None, 443)
+        or parsed.username
+        or parsed.password
+        or not parsed.path.startswith("/e/")
+    ):
+        raise HTTPException(status_code=400, detail="Only public HTTPS pages under replayer.pro/e/ can be checked.")
+    page_url = "https://" + host + parsed.path
+    if parsed.query:
+        page_url += "?" + parsed.query
+
+    ip_address = _public_ip_for_replayer(host)
+    connection = PinnedHTTPSConnection(host, ip_address, timeout=7)
+    try:
+        request_target = parsed.path or "/"
+        if parsed.query:
+            request_target += "?" + parsed.query
+        connection.request(
+            "GET",
+            request_target,
+            headers={
+                "Host": host,
+                "User-Agent": "StreamCatch-PublicEmbedResolver/0.3",
+                "Accept": "text/html",
+                "Accept-Encoding": "identity",
+                "Connection": "close",
+            },
+        )
+        response = connection.getresponse()
+        if response.status != 200:
+            raise HTTPException(status_code=502, detail="Re:player returned HTTP " + str(response.status) + ".")
+        content_type = (response.getheader("Content-Type") or "").lower()
+        if "text/html" not in content_type:
+            raise HTTPException(status_code=502, detail="The Re:player URL did not return an HTML page.")
+        body = response.read(1_500_001)
+        if len(body) > 1_500_000:
+            raise HTTPException(status_code=413, detail="The page is too large for public embed inspection.")
+    except HTTPException:
+        raise
+    except (OSError, ssl.SSLError, http.client.HTTPException):
+        raise HTTPException(status_code=502, detail="Could not retrieve the public Re:player page.")
+    finally:
+        connection.close()
+
+    parser = PublicYoutubeEmbedParser()
+    parser.feed(body.decode("utf-8", errors="replace"))
+    video_id = None
+    for candidate in parser.candidates:
+        video_id = _youtube_id_from_public_embed(candidate, page_url)
+        if video_id:
+            break
+
+    if not video_id:
+        return {
+            "found": False,
+            "message": "No public YouTube iframe URL was found in the page's readable HTML. The publisher may not expose the original link; StreamCatch does not inspect hidden player data or protected streams.",
+        }
+    return {
+        "found": True,
+        "video_id": video_id,
+        "youtube_url": "https://www.youtube.com/watch?v=" + video_id,
+        "embed_url": "https://www.youtube-nocookie.com/embed/" + video_id + "?playsinline=1&rel=0",
+        "title": parser.title or None,
+        "method": "public_iframe_or_video_metadata",
+    }
+
+
 @app.get("/", response_class=HTMLResponse)
 async def home():
     return HTMLResponse(HTML)
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "service": "streamcatch", "version": "0.2"}
+    return {"status": "ok", "service": "streamcatch", "version": "0.3"}
